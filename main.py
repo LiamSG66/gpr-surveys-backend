@@ -30,6 +30,10 @@ gpr_image = (
 # Load secrets from Modal's secret store (set via modal secret create)
 gpr_secrets = modal.Secret.from_name("gpr-surveys-secrets")
 gpr_service_account = modal.Secret.from_name("gpr-service-account")
+# Holds QB_TAX_CODE_GST_ID — read by tools/create_quickbooks_invoice.py at
+# call time. Attached only to field_report_endpoint since that's the sole
+# entry point that creates QB invoices.
+gpr_qb_tax = modal.Secret.from_name("gpr-qb-tax")
 
 
 def _verify_webhook_secret(headers: dict) -> bool:
@@ -250,7 +254,7 @@ async def generate_quote_pdf_endpoint(request: Request) -> dict:
 
 # ─── HTTP: Field Report ───────────────────────────────────────────────────────
 
-@app.function(image=gpr_image, secrets=[gpr_secrets, gpr_service_account], scaledown_window=60)
+@app.function(image=gpr_image, secrets=[gpr_secrets, gpr_service_account, gpr_qb_tax], scaledown_window=60)
 @modal.fastapi_endpoint(method="POST")
 async def field_report_endpoint(request: Request) -> dict:
     headers = dict(request.headers)
