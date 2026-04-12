@@ -3,7 +3,12 @@ Create a QuickBooks Online invoice for a completed job.
 
 - Finds or creates the customer by email
 - Creates an invoice with billing address, custom fields (Job#, PO#), CC emails
-- No line items (entered manually in QBO)
+- Sets CustomerMemo with PO/Job/thank-you so the customer sees it in the email
+- Default tax: 5% GST when QB_TAX_CODE_GST_ID env is set, otherwise relies on
+  QBO customer-level default
+- One blank line item (QBO requires at least one) — Louis fills in real items
+  manually before sending
+- TxnDate is intentionally NOT set; QBO defaults to today and Louis adjusts in QBO
 
 Input payload:
     {
@@ -17,7 +22,6 @@ Input payload:
                 "province": str,
                 "postal":   str
             },
-            "invoice_date": str,   # "YYYY-MM-DD"
             "job_number":   str,
             "po_number":    str,
             "cc_emails":    str    # comma-separated
@@ -29,7 +33,6 @@ Returns:
 """
 
 import os
-from datetime import datetime
 
 from quickbooks import QuickBooks
 from quickbooks.objects.customer import Customer
@@ -42,6 +45,29 @@ from tools.qb_client import get_qb_client
 # 1 = P.O. Number, 2 = Job Number, 3 = Service
 QB_CF_PO_NUMBER_ID  = "1"
 QB_CF_JOB_NUMBER_ID = "2"
+
+# QBO TaxCode ID for 5% GST. Read from env at call time so Louis can set it in
+# Modal secrets without redeploying. Resolve via scripts/find_gst_tax_code.py.
+# When unset, GlobalTaxCalculation = "TaxExcluded" still applies and QBO falls
+# back to the customer-level default tax code.
+
+
+def _build_customer_memo(po_number: str, job_number: str) -> str:
+    """Format the customer-facing invoice memo (Message displayed on invoice).
+
+    Renders P.O. and Job number lines (omitting blanks) followed by a blank
+    line and the thank-you footer. Always present, regardless of whether
+    PO/Job are blank.
+    """
+    lines: list[str] = []
+    if po_number:
+        lines.append(f"P.O. Number: {po_number}")
+    if job_number:
+        lines.append(f"Job Number: {job_number}")
+    if lines:
+        lines.append("")
+    lines.append("Thank you for your business.")
+    return "\n".join(lines)
 
 
 # ─── Customer helpers ─────────────────────────────────────────────────────────
@@ -112,26 +138,27 @@ def run(payload: dict) -> dict:
     customer_display_name = inv.get("customer_display_name", "")
     billing_email         = inv.get("billing_email", "")
     billing_addr          = inv.get("billing_address", {})
-    invoice_date          = inv.get("invoice_date", datetime.today().strftime("%Y-%m-%d"))
     job_number            = inv.get("job_number", "")
     po_number             = inv.get("po_number", "")
     cc_emails             = inv.get("cc_emails", "")
-
 
     qb = get_qb_client()
 
     customer_id = _ensure_customer(qb, customer_display_name, billing_email, billing_addr)
 
     invoice = Invoice()
-    invoice.GlobalTaxCalculation = "NotApplicable"
+    # TaxExcluded means line amounts are pre-tax and QBO applies the tax code
+    # configured below. With NotApplicable, QBO was inconsistently dropping tax.
+    invoice.GlobalTaxCalculation = "TaxExcluded"
 
     # Customer ref
     invoice.CustomerRef = Ref()
     invoice.CustomerRef.value = customer_id
     invoice.CustomerRef.name  = customer_display_name
 
-    # Date
-    invoice.TxnDate = invoice_date
+    # TxnDate intentionally NOT set — QBO defaults to today and Louis picks
+    # the real date manually before sending. Sidesteps the python-quickbooks
+    # serialization bug that produced year=99999 invoices.
 
     # Billing email
     invoice.BillEmail = EmailAddress()
@@ -151,6 +178,10 @@ def run(payload: dict) -> dict:
     bill_addr.PostalCode = billing_addr.get("postal", "")
     bill_addr.Country = "Canada"
     invoice.BillAddr = bill_addr
+
+    # Customer-facing memo (renders in the QBO invoice email body and on the PDF)
+    invoice.CustomerMemo = Ref()
+    invoice.CustomerMemo.value = _build_customer_memo(po_number, job_number)
 
     # Custom fields — print on invoice PDF (DefinitionIds match QBO Settings > Custom Fields order)
     print(f"[qb_invoice] po_number={po_number!r} job_number={job_number!r}")
@@ -173,12 +204,18 @@ def run(payload: dict) -> dict:
     if custom_fields:
         invoice.CustomField = custom_fields
 
-    # QBO requires at least one line item even if empty
-    # Add a placeholder description line
+    # QBO requires at least one line item even if empty.
+    # Blank description so Louis has a clean starting point — he fills in
+    # real line items manually before sending.
     line = SalesItemLine()
     line.Amount = 0
-    line.Description = f"Job {job_number} — GPR Surveys Inc. (Line items to be added)"
+    line.Description = ""
     line.SalesItemLineDetail = SalesItemLineDetail()
+    # Apply 5% GST tax code if configured. Falls back to QBO customer default.
+    gst_tax_code_id = os.environ.get("QB_TAX_CODE_GST_ID")
+    if gst_tax_code_id:
+        line.SalesItemLineDetail.TaxCodeRef = Ref()
+        line.SalesItemLineDetail.TaxCodeRef.value = gst_tax_code_id
     invoice.Line = [line]
 
     invoice.save(qb=qb)
