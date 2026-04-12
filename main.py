@@ -391,17 +391,28 @@ async def send_tech_credentials_endpoint(request: Request) -> dict:
 @app.function(image=gpr_image, secrets=[gpr_secrets, gpr_service_account], scaledown_window=60)
 @modal.fastapi_endpoint(method="POST")
 async def send_tech_notification_endpoint(request: Request) -> dict:
-    """Send a technician_assignment or technician_unassignment email."""
+    """Send a technician-related email.
+
+    Accepts three templates:
+      - technician_assignment / technician_unassignment: internal email to the
+        tech. Requires payload.tech_email.
+      - customer_tech_assigned: customer-facing email that includes the tech
+        contact card. Targets booking.customers.email; Cc fan-out is built
+        inside send_email.run() from booking.cc_emails + booking.site_contacts.
+    """
     headers = dict(request.headers)
     if not _verify_webhook_secret(headers):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     payload = await request.json()
     template = payload.get("template")
-    if template not in ("technician_assignment", "technician_unassignment"):
-        raise HTTPException(status_code=400, detail="template must be technician_assignment or technician_unassignment")
-    if not payload.get("tech_email"):
-        raise HTTPException(status_code=400, detail="tech_email is required")
+    allowed = ("technician_assignment", "technician_unassignment", "customer_tech_assigned")
+    if template not in allowed:
+        raise HTTPException(status_code=400, detail=f"template must be one of: {', '.join(allowed)}")
+    if template in ("technician_assignment", "technician_unassignment") and not payload.get("tech_email"):
+        raise HTTPException(status_code=400, detail="tech_email is required for technician_assignment/unassignment")
+    if template == "customer_tech_assigned" and not payload.get("booking"):
+        raise HTTPException(status_code=400, detail="booking is required for customer_tech_assigned")
 
     try:
         import tools.send_email as emailer

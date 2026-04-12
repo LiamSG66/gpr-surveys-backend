@@ -1,6 +1,7 @@
 """
 Send email via Gmail API.
-Supports templates: booking_received, customer_confirmation, internal_notification, customer_cancellation,
+Supports templates: booking_received, customer_confirmation, customer_tech_assigned,
+                    internal_notification, customer_cancellation,
                     customer_modification, booking_reminder, contact_notification,
                     quote_email, stale_contacts_alert, quote_followup,
                     technician_assignment, technician_unassignment, tech_date_change,
@@ -129,6 +130,66 @@ def _fmt_address(booking: dict) -> str:
     return ", ".join(p for p in parts if p)
 
 
+def _build_booking_cc(booking: dict, to_email: str) -> list[str] | None:
+    """Collect Cc recipients for a booking-lifecycle email.
+
+    Combines the primary site contact email, any additional site contacts from
+    the booking_site_contacts junction, and the arbitrary cc_emails array on
+    the bookings row. Case-insensitive dedup; strips the To recipient.
+    """
+    raw: list[str] = []
+    primary = booking.get("site_contact_email")
+    if primary:
+        raw.append(primary)
+    for sc in booking.get("site_contacts") or []:
+        email = (sc or {}).get("email")
+        if email:
+            raw.append(email)
+    for email in booking.get("cc_emails") or []:
+        if email:
+            raw.append(email)
+
+    to_lc = (to_email or "").strip().lower()
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for e in raw:
+        lc = e.strip().lower()
+        if not lc or lc == to_lc or lc in seen:
+            continue
+        seen.add(lc)
+        cleaned.append(lc)
+    return cleaned or None
+
+
+def _tech_contact_card_html(tech: dict) -> str:
+    """Render an inline tech contact card for a customer-facing email.
+
+    Safe to call with a partially populated tech dict. Returns empty string if
+    the tech is falsy. Phone row is omitted when phone is null/empty.
+    """
+    if not tech:
+        return ""
+    name  = _esc(tech.get("name", ""))
+    email = _esc(tech.get("email", ""))
+    phone = _esc(tech.get("phone", "")) if tech.get("phone") else ""
+
+    phone_row = (
+        f'<tr><td style="padding:8px 0;color:#94a3b8;font-size:13px;">Phone</td>'
+        f'<td style="padding:8px 0;font-size:13px;">{phone}</td></tr>'
+        if phone else ""
+    )
+    return f"""
+    <div style="margin:32px 0;padding:20px;border:1px solid #2a2a2a;background:#111111;">
+      <p style="font-size:10px;letter-spacing:0.2em;text-transform:uppercase;color:#FFD700;margin:0 0 12px;">Your Technician</p>
+      <table style="width:100%;border-collapse:collapse;">
+        <tr><td style="padding:8px 0;color:#94a3b8;font-size:13px;width:38%;">Name</td><td style="padding:8px 0;font-size:13px;font-weight:600;">{name}</td></tr>
+        <tr><td style="padding:8px 0;color:#94a3b8;font-size:13px;">Email</td><td style="padding:8px 0;font-size:13px;">{email}</td></tr>
+        {phone_row}
+      </table>
+    </div>
+    """
+
+
 def _customer_confirmation(booking: dict) -> tuple[str, str, str]:
     job = booking.get("job_number", "")
     service = booking.get("service", "")
@@ -138,6 +199,7 @@ def _customer_confirmation(booking: dict) -> tuple[str, str, str]:
     customer = booking.get("customers") or {}
     first_name = customer.get("first_name", "")
     customer_email = customer.get("email", "")
+    tech_card = _tech_contact_card_html(booking.get("technicians") or {})
 
     modify_token = _generate_modify_token(job, customer_email) if job and customer_email else ""
     modify_url = f"https://gprsurveys.ca/modify?token={modify_token}" if modify_token else "https://gprsurveys.ca/modify"
@@ -162,6 +224,7 @@ def _customer_confirmation(booking: dict) -> tuple[str, str, str]:
         <tr><td style="padding:10px 0;color:#94a3b8;font-size:13px;border-bottom:1px solid #2a2a2a;">Time</td><td style="padding:10px 0;font-size:13px;border-bottom:1px solid #2a2a2a;">{booking_time}</td></tr>
         <tr><td style="padding:10px 0;color:#94a3b8;font-size:13px;">Location</td><td style="padding:10px 0;font-size:13px;">{h_location}</td></tr>
       </table>
+      {tech_card}
       <p style="margin-bottom:8px;">
         <a href="{modify_url}" style="display:inline-block;background:#FFD700;color:#0a0a0a;text-decoration:none;font-size:12px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;padding:12px 24px;">
           Modify My Booking
@@ -173,6 +236,79 @@ def _customer_confirmation(booking: dict) -> tuple[str, str, str]:
     </div>
     """
     plain = f"Booking Confirmed — {job}\nService: {service}\nDate(s): {date} at {booking_time}\nLocation: {location}\n\nModify your booking: {modify_url}"
+    return subject, html, plain
+
+
+def _customer_tech_assigned(booking: dict) -> tuple[str, str, str]:
+    """Customer-facing email sent when a technician is assigned to a confirmed booking.
+
+    Contains the tech contact card so the customer and every Cc'd site contact
+    can reach the tech directly. Upstream (the PATCH route) is responsible for
+    only triggering this on confirmed bookings with a non-null assigned_to.
+    """
+    job = booking.get("job_number", "")
+    date = _fmt_dates(booking)
+    booking_time = _fmt_time(booking.get("booking_time", ""))
+    customer = booking.get("customers") or {}
+    first_name = customer.get("first_name", "")
+    customer_email = customer.get("email", "")
+    tech = booking.get("technicians") or {}
+    tech_first = (tech.get("name") or "").split(" ")[0] if tech.get("name") else ""
+    tech_card = _tech_contact_card_html(tech)
+
+    modify_token = _generate_modify_token(job, customer_email) if job and customer_email else ""
+    modify_url = f"https://gprsurveys.ca/modify?token={modify_token}" if modify_token else "https://gprsurveys.ca/modify"
+
+    h_first_name = _esc(first_name)
+    h_job        = _esc(job)
+    h_tech_first = _esc(tech_first)
+
+    subject = f"Your technician for {job} — GPR Surveys"
+    blurb_html = (
+        f"Hi {h_first_name}, your technician for job {h_job} will be {h_tech_first}. "
+        f"Their contact details are below so you or anyone on site can reach them directly."
+        if h_tech_first
+        else f"Hi {h_first_name}, a technician has been assigned to job {h_job}. Their contact details are below."
+    )
+    blurb_plain = (
+        f"Hi {first_name}, your technician for job {job} will be {tech_first}. "
+        f"Their contact details are below."
+        if tech_first
+        else f"Hi {first_name}, a technician has been assigned to job {job}."
+    )
+
+    html = f"""
+    <div style="font-family:sans-serif;max-width:600px;margin:0 auto;background:#0a0a0a;color:#fff;padding:40px;">
+      <div style="border-top:2px solid #FFD700;padding-top:24px;margin-bottom:32px;">
+        <h1 style="font-size:13px;letter-spacing:0.2em;text-transform:uppercase;color:#FFD700;margin:0 0 4px;">GPR SURVEYS</h1>
+      </div>
+      <h2 style="font-size:22px;margin:0 0 8px;">Technician Assigned</h2>
+      <p style="color:#94a3b8;margin-bottom:24px;">{blurb_html}</p>
+      <p style="color:#94a3b8;font-size:13px;margin-bottom:8px;">Date: {date} at {booking_time}</p>
+      {tech_card}
+      <p style="margin-bottom:8px;">
+        <a href="{modify_url}" style="display:inline-block;background:#FFD700;color:#0a0a0a;text-decoration:none;font-size:12px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;padding:12px 24px;">
+          Modify My Booking
+        </a>
+      </p>
+      <p style="font-size:12px;color:#3a3a3a;border-top:1px solid #2a2a2a;padding-top:24px;">
+        Questions? Reply to this email or contact info@gprsurveys.ca.
+      </p>
+    </div>
+    """
+    tech_name  = tech.get("name", "")
+    tech_email = tech.get("email", "")
+    tech_phone = tech.get("phone", "") or ""
+    plain = (
+        f"Technician Assigned — {job}\n\n"
+        f"{blurb_plain}\n\n"
+        f"Date: {date} at {booking_time}\n\n"
+        f"Your Technician:\n"
+        f"  Name: {tech_name}\n"
+        f"  Email: {tech_email}\n"
+        + (f"  Phone: {tech_phone}\n" if tech_phone else "")
+        + f"\nModify your booking: {modify_url}"
+    )
     return subject, html, plain
 
 
@@ -1437,6 +1573,7 @@ def _application_rejected(payload: dict) -> tuple[str, str, str]:
 TEMPLATES = {
     "booking_received":         _booking_received,
     "customer_confirmation":    _customer_confirmation,
+    "customer_tech_assigned":   _customer_tech_assigned,
     "customer_modification":    _customer_modification,
     "customer_cancellation":    _customer_cancellation,
     "internal_notification":    _internal_notification,
@@ -1481,6 +1618,10 @@ _DIRECT_PAYLOAD_TEMPLATES = {"technician_credentials"}
 
 # Templates that receive the full payload and send to payload["tech_email"]
 _TECH_NOTIFICATION_TEMPLATES = {"technician_assignment", "technician_unassignment", "tech_date_change", "time_off_approval"}
+
+# Customer-facing booking templates that honor the unified Cc fan-out
+# (primary site contact + additional site contacts + bookings.cc_emails).
+_BOOKING_CUSTOMER_CC_TEMPLATES = {"booking_received", "customer_confirmation", "customer_tech_assigned"}
 
 
 def run(payload: dict) -> dict:
@@ -1584,12 +1725,14 @@ def run(payload: dict) -> dict:
             "mime_type":     "application/pdf",
         }
 
-    # ── Resolve CC recipients (quote_email only) ──────────────────────────────
+    # ── Resolve CC recipients ─────────────────────────────────────────────────
     cc_list: list[str] | None = None
     if template == "quote_email":
         raw_cc = payload.get("contact", {}).get("cc_emails") or payload.get("cc_emails") or []
         cleaned = [e.strip().lower() for e in raw_cc if e and e.strip() and e.strip().lower() != to.lower()]
         cc_list = cleaned if cleaned else None
+    elif template in _BOOKING_CUSTOMER_CC_TEMPLATES and booking:
+        cc_list = _build_booking_cc(booking, to)
 
     msg_id = _send(service, to, subject, html, plain, attachment=attachment, cc=cc_list)
     result = {f"email_{template}_id": msg_id}
