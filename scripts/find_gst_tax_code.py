@@ -17,7 +17,13 @@ generated invoice. Until set, the tool falls back to QBO's customer-level
 default tax code.
 """
 
-from dotenv import load_dotenv
+import sys
+from pathlib import Path
+
+# Make tools/ importable when running this script directly from anywhere
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv()
 
