@@ -1,7 +1,10 @@
 """
 Fetch a full booking record from Supabase by booking_id.
-Joins technicians to return tech_email and google_calendar_id alongside calendar_owner_email.
-Returns: dict with booking (+ nested customers, booking_files, technicians data).
+Joins customers, booking_files, technicians (name/email/phone/calendar), and
+booking_site_contacts (additional contacts beyond the primary flat columns).
+Returns: dict with booking (+ nested data). The primary site contact stays on
+the flat bookings.site_contact_* columns for backward compat with every
+existing email template.
 """
 
 from supabase import create_client
@@ -17,7 +20,13 @@ def run(payload: dict) -> dict:
 
     result = (
         client.table("bookings")
-        .select("*, customers(*), booking_files(*), technicians(email, google_calendar_id)")
+        .select(
+            "*, "
+            "customers(*), "
+            "booking_files(*), "
+            "technicians(name, email, phone, google_calendar_id), "
+            "booking_site_contacts(id, first_name, last_name, phone, email, sort_order)"
+        )
         .eq("id", booking_id)
         .single()
         .execute()
@@ -26,7 +35,16 @@ def run(payload: dict) -> dict:
     if not result.data:
         raise RuntimeError(f"fetch_booking: booking {booking_id} not found")
 
-    return {"booking": result.data}
+    booking = result.data
+
+    # Normalize the junction array onto a stable key for downstream tools.
+    # Supabase returns the related rows under the relation name; sort by sort_order.
+    raw_contacts = booking.pop("booking_site_contacts", None) or []
+    booking["site_contacts"] = sorted(
+        raw_contacts, key=lambda c: (c.get("sort_order") or 0, c.get("created_at") or "")
+    )
+
+    return {"booking": booking}
 
 
 if __name__ == "__main__":
