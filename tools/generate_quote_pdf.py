@@ -752,10 +752,28 @@ def _cover_page(contact, quote_data, template_type, styles):
 
 # ─── Project overview page ────────────────────────────────────────────────────
 
-def _project_overview_page(quote_data, site_image_data, styles):
+def _image_bytes_to_png_bytes(data: bytes) -> bytes:
+    """Render the first page of a PDF to PNG bytes; passthrough for non-PDF."""
+    if not data:
+        return data
+    if data[:4] == b"%PDF":
+        import fitz  # pymupdf
+        pdf_doc = fitz.open(stream=data, filetype="pdf")
+        try:
+            page = pdf_doc[0]
+            pix = page.get_pixmap(dpi=150)
+            return pix.tobytes("png")
+        finally:
+            pdf_doc.close()
+    return data
+
+
+def _project_overview_page(quote_data, styles):
+    """Project overview text only. Site plan images now render on their own
+    full pages via _site_plan_pages() so multi-site jobs each get a dedicated page.
+    """
     story = []
 
-    # PROJECT OVERVIEW
     story.append(_section("Project Overview", styles))
 
     overview_items = quote_data.get("project_overview_items") or [
@@ -765,37 +783,46 @@ def _project_overview_page(quote_data, site_image_data, styles):
         if item:
             story.append(_body(item, styles))
 
-    story.append(Spacer(1, 0.2 * inch))
+    story.append(PageBreak())
+    return story
 
-    # SITE PLAN
-    story.append(_section("Site Plan", styles))
 
-    site_img_loaded = False
-    if site_image_data:
-        try:
-            # If the uploaded file is a PDF, render first page to PNG via PyMuPDF
-            image_bytes = site_image_data
-            if site_image_data[:4] == b"%PDF":
-                import fitz  # pymupdf
-                pdf_doc = fitz.open(stream=site_image_data, filetype="pdf")
-                page = pdf_doc[0]
-                pix = page.get_pixmap(dpi=150)
-                image_bytes = pix.tobytes("png")
-                pdf_doc.close()
-            tmp = io.BytesIO(image_bytes)
-            img = RLImage(tmp, width=6.5 * inch, height=5.5 * inch, kind="proportional")
-            story.append(img)
-            site_img_loaded = True
-        except Exception:
-            pass
+def _site_plan_pages(site_images, styles):
+    """One full page per site plan image. site_images is a list of
+    (image_bytes, caption) tuples. Empty list renders nothing.
+    """
+    story = []
+    if not site_images:
+        return story
 
-    if not site_img_loaded:
-        story.append(Paragraph("[SITE IMAGE — attach satellite/plan view]", styles["CaptionItalic"]))
-        story.append(Spacer(1, 0.1 * inch))
+    total = len(site_images)
+    for idx, (image_bytes, caption) in enumerate(site_images):
+        n = idx + 1
+        if total == 1:
+            story.append(_section("Site Plan", styles))
+        else:
+            story.append(_section(f"Site Plan {n} of {total}", styles))
 
-    caption = quote_data.get("site_image_caption", "")
-    if caption:
-        story.append(Paragraph(f"<i>{caption}</i>", styles["CaptionItalic"]))
+        rendered = False
+        if image_bytes:
+            try:
+                png_bytes = _image_bytes_to_png_bytes(image_bytes)
+                tmp = io.BytesIO(png_bytes)
+                img = RLImage(tmp, width=6.5 * inch, height=7.5 * inch, kind="proportional")
+                story.append(img)
+                rendered = True
+            except Exception:
+                pass
+
+        if not rendered:
+            story.append(Paragraph("[SITE IMAGE — attach satellite/plan view]", styles["CaptionItalic"]))
+            story.append(Spacer(1, 0.1 * inch))
+
+        if caption:
+            story.append(Paragraph(f"<i>{caption}</i>", styles["CaptionItalic"]))
+
+        if idx < total - 1:
+            story.append(PageBreak())
 
     story.append(PageBreak())
     return story
@@ -1123,10 +1150,12 @@ def _authorization_page(contact, quote_data, styles):
 
 # ─── Story builder ────────────────────────────────────────────────────────────
 
-def _build_story(contact, quote_data, template_type, styles, site_image_data):
+def _build_story(contact, quote_data, template_type, styles, site_images):
+    """site_images is a list of (image_bytes, caption) tuples (possibly empty)."""
     story = []
     story += _cover_page(contact, quote_data, template_type, styles)
-    story += _project_overview_page(quote_data, site_image_data, styles)
+    story += _project_overview_page(quote_data, styles)
+    story += _site_plan_pages(site_images, styles)
     story += _scope_section(template_type, quote_data, styles)
     story += _pricing_section(quote_data, template_type, styles)
     story += _boilerplate_sections(styles)
@@ -1142,19 +1171,36 @@ def run(payload: dict) -> dict:
             payload.get("template_type")
             or payload.get("quote_data", {}).get("template_type", "locate_single")
         )
-        contact        = payload.get("contact", {})
-        quote_data     = payload.get("quote_data", {})
-        site_image_url = payload.get("site_image_url")
+        contact         = payload.get("contact", {})
+        quote_data      = payload.get("quote_data", {})
+        site_image_urls = payload.get("site_image_urls") or []
 
-        # Pre-download site image once — reused in both passes
-        site_image_data = None
-        if site_image_url:
+        # Backward compat: a legacy single-image payload still works.
+        if not site_image_urls:
+            legacy_url = payload.get("site_image_url")
+            if legacy_url:
+                site_image_urls = [{
+                    "url":     legacy_url,
+                    "caption": quote_data.get("site_image_caption", ""),
+                }]
+
+        # Pre-download every site image once — reused in both build passes.
+        # Each entry becomes a (bytes, caption) tuple; failed downloads keep
+        # the slot with bytes=None so the placeholder still renders.
+        site_images: list[tuple[bytes | None, str]] = []
+        if site_image_urls:
             import urllib.request
-            try:
-                with urllib.request.urlopen(site_image_url, timeout=10) as resp:
-                    site_image_data = resp.read()
-            except Exception:
-                pass
+            for entry in site_image_urls:
+                url = entry.get("url") if isinstance(entry, dict) else None
+                caption = entry.get("caption", "") if isinstance(entry, dict) else ""
+                data: bytes | None = None
+                if url:
+                    try:
+                        with urllib.request.urlopen(url, timeout=10) as resp:
+                            data = resp.read()
+                    except Exception:
+                        data = None
+                site_images.append((data, caption))
 
         styles = _build_styles()
 
@@ -1173,7 +1219,7 @@ def run(payload: dict) -> dict:
         doc1 = make_doc(buf1)
         doc1._total_pages = 99
         doc1.build(
-            _build_story(contact, quote_data, template_type, styles, site_image_data),
+            _build_story(contact, quote_data, template_type, styles, site_images),
             onFirstPage=_on_page,
             onLaterPages=_on_page,
         )
@@ -1184,7 +1230,7 @@ def run(payload: dict) -> dict:
         doc2 = make_doc(buf2)
         doc2._total_pages = total_pages
         doc2.build(
-            _build_story(contact, quote_data, template_type, styles, site_image_data),
+            _build_story(contact, quote_data, template_type, styles, site_images),
             onFirstPage=_on_page,
             onLaterPages=_on_page,
         )
