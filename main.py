@@ -253,37 +253,73 @@ async def generate_quote_pdf_endpoint(request: Request) -> dict:
 
 
 # ─── HTTP: Field Report ───────────────────────────────────────────────────────
+#
+# Async flow to keep Vercel's Hobby-plan 10s function timeout from killing the
+# request: the Vercel route inserts a field_reports row with status='generating',
+# calls this endpoint with the row id, and this endpoint spawns a background
+# Modal function that does the heavy work (PDF render, Drive upload, QB invoice,
+# bookings update) and writes the result back to the field_reports row. The
+# frontend subscribes to Supabase Realtime on that row for completion.
+#
+# generate_field_report_async is a regular @app.function (no @modal.fastapi_endpoint),
+# so it does NOT consume a Modal HTTP endpoint slot.
 
-@app.function(image=gpr_image, secrets=[gpr_secrets, gpr_service_account, gpr_qb_tax], scaledown_window=60)
-@modal.fastapi_endpoint(method="POST")
-async def field_report_endpoint(request: Request) -> dict:
-    headers = dict(request.headers)
-    if not _verify_webhook_secret(headers):
-        raise HTTPException(status_code=401, detail="Unauthorized")
 
-    payload = await request.json()
-    if not payload.get("report_data") or not payload.get("booking"):
-        raise HTTPException(status_code=400, detail="report_data and booking are required")
+@app.function(
+    image=gpr_image,
+    secrets=[gpr_secrets, gpr_service_account, gpr_qb_tax],
+    timeout=900,
+    memory=2048,
+)
+def generate_field_report_async(payload: dict) -> None:
+    """Background job: runs the full field-report pipeline and writes the
+    result back to the field_reports row identified by payload['field_report_id'].
+    Never raises — failures are recorded on the row so the frontend's Realtime
+    subscription can show them."""
+    from config import settings
+    from supabase import create_client
+    from datetime import datetime, timezone, timedelta
 
-    import tools.generate_field_report_pdf as pdf_gen
-    import tools.upload_field_report_to_drive as drive_upload
-    import tools.send_email as emailer
+    field_report_id = payload.get("field_report_id")
+    supabase_client = create_client(settings.supabase_url, settings.supabase_service_key)
 
-    report_data    = payload["report_data"]
+    def _fail(msg: str) -> None:
+        logger.error(f"[generate_field_report_async] {msg}")
+        if not field_report_id:
+            return
+        try:
+            supabase_client.table("field_reports").update({
+                "status":        "failed",
+                "error_message": msg[:2000],
+                "completed_at":  datetime.now(timezone.utc).isoformat(),
+            }).eq("id", field_report_id).execute()
+        except Exception as e:
+            logger.error(f"[generate_field_report_async] failed to mark row failed: {e}")
+
+    if not field_report_id:
+        logger.error("[generate_field_report_async] missing field_report_id in payload")
+        return
+
+    report_data    = payload.get("report_data") or {}
     photos         = payload.get("photos", [])
     cover_photo    = payload.get("cover_photo", None)
-    booking        = payload["booking"]
+    booking        = payload.get("booking") or {}
     create_invoice = payload.get("create_invoice", False)
     invoice_data   = payload.get("invoice_data", {})
     review_email   = payload.get("review_email", False)
     report_date    = report_data.get("report_date", "")
 
+    if not report_data or not booking:
+        _fail("report_data and booking are required")
+        return
+
     try:
-        # Step 1 — Generate PDF
+        import tools.generate_field_report_pdf as pdf_gen
+        import tools.upload_field_report_to_drive as drive_upload
+
         pdf_result = pdf_gen.run({"report_data": report_data, "photos": photos, "cover_photo": cover_photo})
         pdf_bytes  = pdf_result["pdf_bytes"]
 
-        # Step 2 — Upload to Drive
         drive_result = drive_upload.run({
             "booking":     booking,
             "pdf_bytes":   pdf_bytes,
@@ -295,7 +331,6 @@ async def field_report_endpoint(request: Request) -> dict:
         invoice_id  = None
         invoice_url = None
 
-        # Step 3+4 — QuickBooks invoice
         if create_invoice and invoice_data:
             try:
                 import tools.create_quickbooks_invoice as qb_invoice
@@ -307,35 +342,58 @@ async def field_report_endpoint(request: Request) -> dict:
                 filename    = f"{report_data.get('job_number', 'report')}_Field_Report_{report_date}.pdf"
                 qb_attach.run({"invoice_id": invoice_id, "pdf_bytes": pdf_bytes, "filename": filename})
             except Exception as e:
-                logger.error(f"[field_report_endpoint] QB invoice failed: {e}")
-                # Don't fail — Drive upload already succeeded
+                logger.error(f"[generate_field_report_async] QB invoice failed: {e}")
+                # Non-fatal — PDF already on Drive
 
-        # Step 5 — Schedule Google Review email (sent by cron 24h later)
         if review_email:
             try:
-                from config import settings
-                from supabase import create_client
-                from datetime import datetime, timezone, timedelta
-                supabase_client = create_client(settings.supabase_url, settings.supabase_service_key)
                 scheduled_at = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
                 supabase_client.table("bookings") \
                     .update({"review_email_scheduled_at": scheduled_at, "review_email_sent": False}) \
                     .eq("id", booking["id"]) \
                     .execute()
-                logger.info(f"[field_report_endpoint] Review email scheduled for {scheduled_at}")
+                logger.info(f"[generate_field_report_async] Review email scheduled for {scheduled_at}")
             except Exception as e:
-                logger.error(f"[field_report_endpoint] Failed to schedule review email: {e}")
+                logger.error(f"[generate_field_report_async] Failed to schedule review email: {e}")
 
-        return {
-            "drive_file_id":  drive_file_id,
-            "drive_file_url": drive_file_url,
-            "invoice_id":     invoice_id,
-            "invoice_url":    invoice_url,
-        }
+        supabase_client.table("field_reports").update({
+            "status":                 "completed",
+            "drive_file_url":         drive_file_url,
+            "drive_file_id":          drive_file_id,
+            "quickbooks_invoice_id":  invoice_id,
+            "quickbooks_invoice_url": invoice_url,
+            "completed_at":           datetime.now(timezone.utc).isoformat(),
+        }).eq("id", field_report_id).execute()
+
+        job_number = booking.get("job_number")
+        if drive_file_url and job_number:
+            try:
+                supabase_client.table("bookings") \
+                    .update({"field_report_drive_url": drive_file_url}) \
+                    .eq("job_number", job_number) \
+                    .execute()
+            except Exception as e:
+                logger.error(f"[generate_field_report_async] Failed to update booking drive url: {e}")
 
     except Exception as e:
-        logger.error(f"[field_report_endpoint] {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        _fail(str(e))
+
+
+@app.function(image=gpr_image, secrets=[gpr_secrets, gpr_service_account, gpr_qb_tax], scaledown_window=60)
+@modal.fastapi_endpoint(method="POST")
+async def field_report_endpoint(request: Request) -> dict:
+    headers = dict(request.headers)
+    if not _verify_webhook_secret(headers):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    payload = await request.json()
+    if not payload.get("field_report_id"):
+        raise HTTPException(status_code=400, detail="field_report_id is required")
+    if not payload.get("report_data") or not payload.get("booking"):
+        raise HTTPException(status_code=400, detail="report_data and booking are required")
+
+    generate_field_report_async.spawn(payload)
+    return {"status": "queued", "field_report_id": payload["field_report_id"]}
 
 
 # ─── HTTP: Send Quote Email ───────────────────────────────────────────────────
