@@ -36,7 +36,7 @@ import os
 
 from quickbooks import QuickBooks
 from quickbooks.objects.customer import Customer
-from quickbooks.objects.invoice import Invoice
+from quickbooks.objects.invoice import Invoice, CustomerMemo
 from quickbooks.objects.detailline import SalesItemLine, SalesItemLineDetail
 from quickbooks.objects.base import Ref, EmailAddress, Address as BillAddr, CustomField
 from tools.qb_client import get_qb_client
@@ -179,8 +179,10 @@ def run(payload: dict) -> dict:
     bill_addr.Country = "Canada"
     invoice.BillAddr = bill_addr
 
-    # Customer-facing memo (renders in the QBO invoice email body and on the PDF)
-    invoice.CustomerMemo = Ref()
+    # Customer-facing memo (renders in the QBO invoice email body and on the PDF).
+    # Must use the dedicated CustomerMemo class — Ref serializes extra `name`
+    # and `type` fields that QBO's MemoRef schema rejects as unsupported props.
+    invoice.CustomerMemo = CustomerMemo()
     invoice.CustomerMemo.value = _build_customer_memo(po_number, job_number)
 
     # Custom fields — print on invoice PDF (DefinitionIds match QBO Settings > Custom Fields order)
